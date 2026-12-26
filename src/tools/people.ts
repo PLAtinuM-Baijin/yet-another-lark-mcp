@@ -27,10 +27,10 @@ export function registerPeopleTools(server: McpServer) {
       const res = await postWithAuth(getUserToken(), '/open-apis/search/v1/user', { query, page_size: String(page_size ?? 10) });
       if (res.code !== 0) throw new Error(`Lark API ${res.code}: ${res.msg}`);
       const users = (res.data?.users ?? []).map((u: any) => ({
-        open_id: u.id?.open_id,
+        open_id: u.open_id ?? u.id?.open_id,
         name: u.name,
         en_name: u.en_name ?? undefined,
-        department: u.department_name ?? undefined,
+        department: u.department_name ?? (u.department_ids?.length ? u.department_ids.join(',') : undefined),
       })).filter((u: any) => u.open_id);
       return { users, count: users.length };
     }),

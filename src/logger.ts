@@ -2,8 +2,9 @@
  * Simple append-only NDJSON logger for lark-mcp.
  * Writes to ~/.config/lark-mcp/lark-mcp.log
  *
- * Two event types:
+ * Three event types:
  *   {"ts":"...","event":"message","from":"ou_xxx","chat_id":"oc_xxx","text":"..."}
+ *   {"ts":"...","event":"raw_message","message_id":"om_xxx","sender_id":"ou_xxx",...}
  *   {"ts":"...","event":"tool_call","tool":"feishu_im_send","params":{...},"ok":true,"ms":142}
  *
  * Rotation: when lark-mcp.log exceeds MAX_LOG_BYTES (5 MB), it is renamed to
@@ -65,6 +66,18 @@ export function logMessage(opts: {
     ? String(opts.content?.text ?? '').slice(0, 300)
     : `[${opts.msg_type}]`;
   write({ event: 'message', from: opts.from, chat_id: opts.chat_id, text });
+}
+
+/** Log the full raw queued message (untruncated) — for debugging WS delivery. */
+export function logRawMessage(msg: {
+  message_id: string;
+  sender_id:  string;
+  chat_id:    string;
+  msg_type:   string;
+  content:    any;
+  parent_id?: string;
+}): void {
+  write({ event: 'raw_message', ...msg });
 }
 
 /** Log a tool call (called via the server.tool wrapper in index.ts). */

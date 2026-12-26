@@ -165,6 +165,40 @@ export function registerImTools(server: McpServer) {
     }),
   );
 
+  // ── get single message ─────────────────────────────────────────────────────
+  server.tool(
+    'feishu_im_get_message',
+    [
+      'Get one message by its message_id (om_xxx) — e.g. read a quoted/replied-to message',
+      'referenced by parent_message_id in feishu_im_watch output.',
+      '',
+      'For msg_type=file the content holds file_key/file_name — pass them to feishu_im_fetch_resource',
+      'to download it. For msg_type=image the content holds image_key.',
+    ].join('\n'),
+    {
+      message_id: z.string().describe('Message ID (om_xxx)'),
+    },
+    async ({ message_id }) => withAuth(async () => {
+      const client = getLarkClient();
+      const res = await (client as any).im.message.get({ path: { message_id } });
+      if (res.code !== 0) throw new Error(`Lark API ${res.code}: ${res.msg}`);
+      const m = res.data?.items?.[0];
+      if (!m) return { found: false, message_id };
+      let content = m.body?.content ?? null;
+      try { content = JSON.parse(content); } catch { /* keep raw string */ }
+      return {
+        found: true,
+        message_id: m.message_id,
+        chat_id: m.chat_id,
+        sender_id: m.sender?.id,
+        msg_type: m.msg_type,
+        create_time: m.create_time,
+        parent_message_id: m.parent_id || undefined,
+        content,
+      };
+    }),
+  );
+
   // ── fetch_resource ─────────────────────────────────────────────────────────
   server.tool(
     'feishu_im_fetch_resource',
@@ -186,10 +220,25 @@ export function registerImTools(server: McpServer) {
       const stream = typeof res.getReadableStream === 'function' ? res.getReadableStream() : res;
       const buffer = await streamToBuffer(stream);
 
+      // Prefer the original filename's extension — Feishu reports generic content-types
+      // (e.g. application/msword for .docx), which would otherwise save as .bin.
+      let nameExt = '';
+      if (type === 'file') {
+        try {
+          const mRes = await (client as any).im.message.get({ path: { message_id } });
+          const m = mRes?.data?.items?.[0];
+          if (m?.message_id === message_id && m?.msg_type === 'file') {
+            let mc: any = m.body?.content ?? '';
+            try { mc = JSON.parse(mc); } catch { /* keep string */ }
+            if (mc?.file_name) nameExt = extname(String(mc.file_name)).toLowerCase();
+          }
+        } catch { /* best-effort — fall back to MIME map */ }
+      }
+
       // Infer extension from Content-Type header
       const contentType: string = res.headers?.['content-type'] ?? '';
       const mimeType = contentType.split(';')[0].trim();
-      const ext = MIME_TO_EXT[mimeType] ?? (type === 'image' ? '.bin' : '.bin');
+      const ext = nameExt || MIME_TO_EXT[mimeType] || '.bin';
 
       const dir = join(tmpdir(), 'lark-mcp');
       await mkdir(dir, { recursive: true });

@@ -60,6 +60,12 @@ function drainQueue(chat_id: string | undefined) {
   return matching;
 }
 
+/** Highest feishu_im_watch call id seen. Each new watch bumps it; an older
+ *  handler notices it has been superseded and exits without consuming any
+ *  message — this reaps "zombie" loops whose client died (call aborted) while
+ *  the server-side poll kept running, which would otherwise swallow messages. */
+let watchSeq = 0;
+
 const COLLECT_IDLE_MS = 5_000;  // return once this many ms pass with no new message
 
 async function patchCard(message_id: string, cardJson: object) {
@@ -86,19 +92,26 @@ export function registerLoopTools(server: McpServer) {
       'On timed_out: call watch again immediately — no action needed.',
       '',
       'chat_id (oc_xxx): watch a single chat. Omit to watch all chats (chat_id shown per message).',
-      'timeout: max minutes before returning timed_out. Default 360.',
+      'timeout: max minutes before returning timed_out. Default 20 (the MCP client aborts idle calls after ~30 min, so longer values are not useful).',
     ].join('\n'),
     {
       chat_id: z.string().optional().describe('Chat to monitor (oc_xxx). Omit to watch all chats.'),
-      timeout: z.number().int().min(1).max(360).default(360).optional()
-                 .describe('Max minutes before timed_out. Default 360.'),
+      timeout: z.number().int().min(1).max(360).default(20).optional()
+                 .describe('Max minutes before timed_out. Default 20.'),
     },
-    async ({ chat_id, timeout = 360 }) => withAuth(async () => {
+    async ({ chat_id, timeout = 20 }, extra: any) => withAuth(async () => {
+      const mySeq = ++watchSeq;
+      /** Non-null when this watch must stop without consuming anything:
+       *  its client went away (AbortSignal) or a newer watch took over. */
+      const stopReason = (): string | null =>
+        extra?.signal?.aborted === true ? 'cancelled by client'
+        : mySeq !== watchSeq ? 'superseded by a newer watch'
+        : null;
       const deadline = Date.now() + timeout * 60 * 1000;
       const watchStart = Date.now(); // messages older than this were queued before the watch started
       const wait = (ms: number) => new Promise<void>(r => setTimeout(r, ms));
 
-      type MsgLine = { source: 'live' | 'queued'; time: string; texts: string[]; reply_to: string; chat_id?: string };
+      type MsgLine = { source: 'live' | 'queued'; time: string; texts: string[]; reply_to: string; chat_id?: string; parent_id?: string };
 
       /** Build the final tool result as a human-readable string.
        *  Hierarchy: sender → queued/live lines → merged texts. */
@@ -136,12 +149,13 @@ export function registerLoopTools(server: McpServer) {
           if (!bySender.has(key)) bySender.set(key, []);
           const lines = bySender.get(key)!;
           const last = lines[lines.length - 1];
-          // Merge consecutive messages from same sender+chat with same source
-          if (last && last.source === source) {
+          // Merge consecutive messages from same sender+chat with same source.
+          // Quoted messages (parent_id) stay on their own line — merging would drop the parent reference.
+          if (last && last.source === source && !m.parent_id && !last.parent_id) {
             last.texts.push(text);
             last.reply_to = m.message_id;
           } else {
-            const line: MsgLine = { source, time: datetime, texts: [text], reply_to: m.message_id };
+            const line: MsgLine = { source, time: datetime, texts: [text], reply_to: m.message_id, parent_id: m.parent_id };
             if (chat_id === undefined) line.chat_id = m.chat_id;
             lines.push(line);
           }
@@ -161,9 +175,10 @@ export function registerLoopTools(server: McpServer) {
           const hasLive   = lines.some(l => l.source === 'live');
 
           // Render queued lines first, then separator, then live lines
+          const parentNote = (l: MsgLine) => l.parent_id ? `  parent_message_id: ${l.parent_id}` : '';
           for (const line of lines.filter(l => l.source === 'queued')) {
             const content = line.texts.map(t => `"${t}"`).join(' / ');
-            parts.push(`  [queued] ${line.time}  ${content}`);
+            parts.push(`  [queued] ${line.time}  ${content}${parentNote(line)}`);
           }
           if (hasQueued) {
             parts.push('  (sent earlier — no urgent reply needed)');
@@ -171,7 +186,7 @@ export function registerLoopTools(server: McpServer) {
           }
           for (const line of lines.filter(l => l.source === 'live')) {
             const content = line.texts.map(t => `"${t}"`).join(' / ');
-            parts.push(`  [live]   ${line.time}  ${content}  message_id: ${line.reply_to}`);
+            parts.push(`  [live]   ${line.time}  ${content}  message_id: ${line.reply_to}${parentNote(line)}`);
           }
         }
 
@@ -197,6 +212,12 @@ export function registerLoopTools(server: McpServer) {
       while (Date.now() < deadline) {
         if (!firstCheck) await wait(500);
         firstCheck = false;
+
+        const stop = stopReason();
+        if (stop) {
+          console.error(`[watch] ending early (${stop}) — nothing consumed`);
+          return `feishu_im_watch ended early (${stop}); no messages were consumed.`;
+        }
 
         // Expire registered cards and patch them (fire-and-forget)
         for (const { message_id, entry } of drainExpiredCards()) {
@@ -225,6 +246,14 @@ export function registerLoopTools(server: McpServer) {
 
           while (Date.now() - idleStart < COLLECT_IDLE_MS) {
             await wait(300);
+
+            const held = stopReason();
+            if (held) {
+              // hand the batch back so the active/next watch still receives it
+              getMessageQueue().unshift(...batch);
+              console.error(`[watch] ending early (${held}) — ${batch.length} held message(s) returned to the queue`);
+              return `feishu_im_watch ended early (${held}); held messages were returned to the queue.`;
+            }
 
             for (const { message_id, entry } of drainExpiredCards()) {
               const expiredCard = entry.card_type === 'form'
